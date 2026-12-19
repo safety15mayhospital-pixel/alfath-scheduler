@@ -15,28 +15,87 @@ const DB_PATH = path.join(__dirname, 'database.json');
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
+
+// Block direct web access to local databases, backups and environment files.
+// The API is intentionally left unchanged in this safety patch.
+app.use((req, res, next) => {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(req.path || '/');
+  } catch (_) {
+    return res.status(400).end();
+  }
+
+  const segments = pathname.replace(/\\/g, '/').split('/').filter(Boolean);
+  const basename = (segments[segments.length - 1] || '').toLowerCase();
+  const exposesPrivateFile =
+    basename === 'database.json' ||
+    segments.some(segment => segment.toLowerCase() === 'backups') ||
+    segments.some(segment => /^\.env(?:\.|$)/i.test(segment));
+
+  if (exposesPrivateFile) return res.status(404).end();
+  next();
+});
+
 app.use(express.static(path.join(__dirname)));
 
 // Helper to read DB
 function getDB() {
-  try {
-    if (!fs.existsSync(DB_PATH)) {
-      return { settings: {}, technicians: [], clients: [], appointments: [] };
-    }
-    const data = fs.readFileSync(DB_PATH, 'utf8');
-    return JSON.parse(data);
-  } catch (err) {
-    console.error('Error reading DB:', err);
+  if (!fs.existsSync(DB_PATH)) {
     return { settings: {}, technicians: [], clients: [], appointments: [] };
+  }
+
+  // Never replace a corrupt database with an empty in-memory object.
+  // Throwing stops the request before a later save can overwrite the original file.
+  const raw = fs.readFileSync(DB_PATH, 'utf8');
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('Database root must be a JSON object');
+    }
+    return data;
+  } catch (err) {
+    console.error('Database JSON is invalid; refusing to continue:', err.message);
+    throw new Error('Database file is unreadable. Original data was preserved.');
   }
 }
 
-// Helper to save DB
+// Save through an atomic rename. Keep a private rolling backup before every write.
+const BACKUP_DIR = path.join(__dirname, 'data', 'backups');
+const BACKUP_RETENTION = 30;
+
 function saveDB(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new TypeError('Database payload must be an object');
+  }
+
+  const serialized = JSON.stringify(data, null, 2);
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true, mode: 0o700 });
+
+  if (fs.existsSync(DB_PATH)) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupPath = path.join(BACKUP_DIR, 'database-' + stamp + '-' + process.pid + '.json');
+    fs.copyFileSync(DB_PATH, backupPath, fs.constants.COPYFILE_EXCL);
+    try { fs.chmodSync(backupPath, 0o600); } catch (_) {}
+
+    const backups = fs.readdirSync(BACKUP_DIR)
+      .filter(name => /^database-.*\.json$/.test(name))
+      .sort()
+      .reverse();
+    for (const oldName of backups.slice(BACKUP_RETENTION)) {
+      fs.unlinkSync(path.join(BACKUP_DIR, oldName));
+    }
+  }
+
+  const tempPath = DB_PATH + '.' + process.pid + '.' + Date.now() + '.tmp';
   try {
-    fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf8');
+    fs.writeFileSync(tempPath, serialized, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(tempPath, DB_PATH);
+    return true;
   } catch (err) {
-    console.error('Error saving DB:', err);
+    try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
+    throw err;
   }
 }
 
